@@ -1,3 +1,5 @@
+//Example implimentation
+
 mod utills;
 use std::{
     fs::File,
