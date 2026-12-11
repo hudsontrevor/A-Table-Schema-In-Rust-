@@ -1,0 +1,34 @@
+
+
+ # An overview of the/my text application protocal  
+
+ As much as http does its job it doesnt hurt to learn something diffrent for a change.
+ The protocal decribed below utilises a basic structure and can be configured to be unique.
+
+
+The protocal is designed for one request per connection servers
+
+ Security ends at the header level but functionality does not. 
+
+ The protocal allows for transmittioin of chunked or sectioned data with each sect a title. 
+  ### A Sample request 
+
+  Required  : { 
+
+    request types headers(req) - prefferebly an enum that impliments Debug to state which types of requests should be allowed.
+
+    tag_pool (tags)  : a list of tags that offer further configurations on a request type, say a POST request should have a 'also_get_keys' tag in its tag pool.
+    The tag pool is not constrainted to any format and anything can be included in a requests tag pool for any use eg authentication. 
+  }
+
+ // request itself 
+
+                          tags seperated by commas              pointers to where the sections start
+                          |                 |                  |                    | 
+  req : SERV_RESP ; tags : also_get_key,hands_on , sec_ptrs : fisrt_section:(at),second:89 , pay_length : (number_of_bytes after the end of this line) ; \n
+  This ia an example section . \n
+  This ia an example section . \n
+
+  
+  
+
