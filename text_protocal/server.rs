@@ -327,10 +327,12 @@ impl Server {
         mut self,
         router: Option<Router>,
         mut after_cycle: Option<
-            impl for<'a> FnMut(
-                &'a mut Vec<(TcpStream, Either, SocketAddr, usize)>,
-                &'a mut EventEmmiter,
-            ),
+            Box<
+                dyn for<'a> FnMut(
+                    &'a mut Vec<(TcpStream, Either, SocketAddr, usize)>,
+                    &'a mut EventEmmiter,
+                ),
+            >,
         >,
     ) {
         // we get an mpc
