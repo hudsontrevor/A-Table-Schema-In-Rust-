@@ -18,6 +18,7 @@ pub enum Errors {
     ClientDisconnected,
     UnknownErr,
     ServerTimeElapsed,
+    InvalidPtr,
 }
 
 #[allow(unused)]
@@ -76,8 +77,7 @@ pub enum Toggle {
     A,
     B,
 }
-pub type ServerEventListener<Events> = (
-    Events,
+pub type ServerEventListener = (
     Box<dyn for<'a> FnMut(&'a mut TcpStream, &'a Either, &mut SocketAddr) -> AfterState>,
     String,
     Toggle,
@@ -85,7 +85,7 @@ pub type ServerEventListener<Events> = (
 );
 
 /// These server events must happen per connection.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Hash, Eq)]
 #[allow(unused)]
 pub enum ServerEvents {
     /// event for when a client connects
@@ -95,12 +95,16 @@ pub enum ServerEvents {
     /// event for when sections are parsed from a request.
     SectionsParsed,
     /// event for when a client disconnects.
+    /// This is prefferably called when the client disconnected.
     Disconnect,
+    /// event for when the server is about to drop a socket after parsing its load.
+    /// This event is diffrent from `ServerEvents::Disconnect` as the server allows listeners to decide wether to retain the stream the stream for this event.
+    /// For this event continue will
+    ToDropSocket,
 }
 
 #[derive(Debug, Clone)]
 #[allow(unused)]
-
 pub enum Either {
     BuiltRequest(BuiltRequest),
     Headers(RequestHeaders, BuiltRequest),
@@ -112,5 +116,33 @@ pub enum Either {
 #[allow(unused)]
 pub enum AfterState {
     DropSocket,
-    Continue,
+    RetainSocket,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ClientEvents {
+    Connect,
+    HeadersParsed,
+    CSectionsParsed,
+    /// This is an event called for when a streams single request has been parsed. A state between finished parsing a request and about to drop the connection
+    ToDropConnection,
+    Disconnect,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum ClientStates {
+    DropConnection,
+    RetainConnection,
+}
+pub trait EventEmmiterClient {
+    fn on(
+        &mut self,
+        event: ClientEvents,
+        call: impl FnMut(&mut TcpStream, &mut Either) -> ClientStates + 'static,
+    ) -> &mut Self;
+    fn once(
+        &mut self,
+        event: ClientEvents,
+        call: impl FnMut(&mut TcpStream, &mut Either) -> ClientStates + 'static,
+    ) -> &mut Self;
+    fn emit(&mut self, event: ClientEvents, args: (&mut TcpStream, &mut Either)) -> bool;
 }

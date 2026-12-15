@@ -85,7 +85,7 @@ pub struct RequestHeaders {
 impl RequestHeaders {
     pub fn new(request_type: impl Debug) -> Self {
         Self {
-            request_type: format!("{:?}", request_type),
+            request_type: format!("{:?}", request_type).replace('"', ""),
             sction_pointers: Vec::new(),
             payload_length: 0,
             tags: Vec::new(),
@@ -187,76 +187,78 @@ impl Request {
         header_size: Option<HeaderAttributes>,
     ) -> Result<RequestHeaders, Errors> {
         let mut header = RequestHeaders::new(String::new());
-        for header_line in str.lines() {
-            if let Some(ref size) = header_size {
-                if !size.fits(&header_line.to_string()) {
-                    return Err(Errors::InvalidHeaderLength);
+        match str.split_once("\n") {
+            None => return Err(Errors::IncompleteHeaders),
+            Some((header_line, _)) => {
+                if let Some(ref size) = header_size {
+                    if !size.fits(&header_line.to_string()) {
+                        return Err(Errors::InvalidHeaderLength);
+                    }
                 }
-            }
-            let key_values = Self::seperated_by(header_line, ':');
-            if key_values.len() != 4 {
-                return Err(Errors::IncompleteHeaders);
-            }
-            let mut count = 0;
-            for (key, val) in key_values {
-                if key == "req" {
-                    header.request_type = val.to_string();
-                    count += 1;
+                let key_values = Self::seperated_by(header_line, ':');
+                if key_values.len() != 4 {
+                    return Err(Errors::IncompleteHeaders);
                 }
-                if key == "tags" {
-                    header.tags = val
-                        .split(',')
-                        .map(|str| str.to_string())
-                        .collect::<Vec<String>>();
-                    count += 1;
-                }
-                /// also a hidden rule. if a user is to put the pay_length field before sec_ptrs the header parsing will fail as the pointers will compare to
-                if key == "sec_ptrs" {
-                    for sect_ptr in val.split(",") {
-                        let (header_title, ptr) = {
-                            let pair = sect_ptr.split(":").collect::<Vec<&str>>();
-                            if pair.len() != 2 {
-                                return Err(Errors::InvalidHeaders);
-                            }
-                            let ptr: usize = match usize::from_str(pair[1]) {
-                                Ok(v) => v,
-                                _ => return Err(Errors::InvalidHeaders),
+                let mut count = 0;
+                for (key, val) in key_values {
+                    if key == "req" {
+                        header.request_type = val.to_string();
+                        count += 1;
+                    }
+                    if key == "tags" {
+                        header.tags = val
+                            .split(',')
+                            .map(|str| str.to_string())
+                            .collect::<Vec<String>>();
+                        count += 1;
+                    }
+                    // also a hidden rule. if a user is to put the pay_length field before sec_ptrs the header parsing will fail as the pointers will compare to
+                    if key == "sec_ptrs" {
+                        for sect_ptr in val.split(",") {
+                            let (header_title, ptr) = {
+                                let pair = sect_ptr.split(":").collect::<Vec<&str>>();
+                                if pair.len() != 2 {
+                                    return Err(Errors::InvalidSectionLoadLength);
+                                }
+                                let ptr: usize = match usize::from_str(pair[1]) {
+                                    Ok(v) => v,
+                                    _ => return Err(Errors::InvalidPtr),
+                                };
+                                (pair[0], ptr)
                             };
-                            (pair[0], ptr)
-                        };
-                        header.sction_pointers.push((header_title.to_string(), ptr));
-                        if let Some(ref headerattr) = header_size {
-                            if !headerattr.check_sections(&header.sction_pointers) {
-                                return Err(Errors::InvalidHeaderLength);
-                            }
-                        };
+                            header.sction_pointers.push((header_title.to_string(), ptr));
+                            if let Some(ref headerattr) = header_size {
+                                if !headerattr.check_sections(&header.sction_pointers) {
+                                    return Err(Errors::InvalidSectionLoadLength);
+                                }
+                            };
+                        }
+                        count += 1;
                     }
-                    count += 1;
-                }
-                if key == "pay_length" {
-                    match FromStr::from_str(val) {
-                        Ok(val) => header.payload_length = val,
-                        _ => return Err(Errors::InvalidHeaders),
+                    if key == "pay_length" {
+                        match FromStr::from_str(val) {
+                            Ok(val) => header.payload_length = val,
+                            _ => return Err(Errors::InvalidHeaders),
+                        }
+                        count += 1;
                     }
-                    count += 1;
                 }
-            }
-            if count != 4 {
-                return Err(Errors::IncompleteHeaders);
-            }
-
-            let mut ptr_vals = Vec::new();
-            // if any ptrs points ahead of stated payload lent
-            for (_, ptr) in header.sction_pointers.iter() {
-                if *ptr >= header.payload_length as usize {
-                    return Err(Errors::SectionPointerOutOfBound);
-                }
-                if ptr_vals.contains(ptr) {
+                if count != 4 {
                     return Err(Errors::InvalidHeaders);
                 }
-                ptr_vals.push(*ptr);
+
+                let mut ptr_vals = Vec::new();
+                // if any ptrs points ahead of stated payload lent
+                for (_, ptr) in header.sction_pointers.iter() {
+                    if *ptr > header.payload_length as usize {
+                        return Err(Errors::SectionPointerOutOfBound);
+                    }
+                    if ptr_vals.contains(ptr) {
+                        return Err(Errors::InvalidHeaders);
+                    }
+                    ptr_vals.push(*ptr);
+                }
             }
-            break;
         }
         Ok(header)
     }
@@ -338,8 +340,11 @@ impl Request {
         *self = Self::ParsedRequest(ParsedRequest::new_with(headers, sections));
         self.get_if_parsing()
     }
-
     fn parse_sections_pointers(sct_ptrs: &Vec<(String, usize)>) -> String {
+        if sct_ptrs.len() == 0 {
+            // no sections
+            return ":0".to_string();
+        }
         sct_ptrs
             .iter()
             .map(|ptr| format!("{}:{}", ptr.0, ptr.1))
@@ -362,7 +367,7 @@ impl Request {
         accumulate
     }
 
-    /// Consumes this state returning a Builtrequest. If the variant is already a BuiltRequest variant it itself is returned.
+    /// Consumes this state machine returning a Builtrequest. If the variant is already a BuiltRequest variant it itself is returned.
     pub fn build(self) -> BuiltRequest {
         match self {
             Request::ParsedRequest(ParsedRequest {
@@ -379,7 +384,7 @@ impl Request {
                     payload: format!(
                         " req : {} ; tags : {} ; sec_ptrs : {} ; pay_length : {} \n{}",
                         headers.request_type,
-                        headers.tags.join(","),
+                        headers.tags.join(",").replace(" ", ""),
                         Self::parse_sections_pointers(&headers.sction_pointers),
                         Self::sect_len(&sections_),
                         Self::structure_sections(&sections_)
@@ -406,7 +411,6 @@ impl Default for HeaderAttributes {
 impl HeaderAttributes {
     /// chacks wether a given strings length is <= the header size
     pub fn fits(&self, str: &String) -> bool {
-        println!("{}", str.len());
         str.len() <= self.sizes.0
     }
 
@@ -468,9 +472,9 @@ impl RequestFactory {
         self.get_request(sections).build()
     }
     pub fn get_request_with_default_sections(&self) -> Request {
-        match self.default_sections {
+        match &self.default_sections {
             None => self.get_request(Vec::new()),
-            Some(ref sects) => self.get_request(sects.clone()),
+            Some(sects) => self.get_request(sects.clone()),
         }
     }
     pub fn get_built_request_with_default_sections(&self) -> BuiltRequest {

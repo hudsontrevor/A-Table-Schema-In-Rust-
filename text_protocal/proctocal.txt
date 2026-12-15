@@ -3,7 +3,7 @@
  # An overview of the/my text application protocal  
 
  As much as http does its job it doesnt hurt to learn something diffrent for a change.
- The protocal decribed below utilises a basic structure and can be configured to be unique.
+ The protocal decribed below utilises a basic structure and can be configured to be unique and functional for your use case except maybe you're dealing with browsers 😭 as I came to learn while doing this project .
 
 
 The protocal is designed for one request per connection servers
@@ -19,16 +19,45 @@ The protocal is designed for one request per connection servers
 
     tag_pool (tags)  : a list of tags that offer further configurations on a request type, say a POST request should have a 'also_get_keys' tag in its tag pool.
     The tag pool is not constrainted to any format and anything can be included in a requests tag pool for any use eg authentication. 
+    However for headers parsing tags are stripped of any spaces in them eg `my tag` becomes `my_tag` but  `my_tag` remains the same.
+    It is advised to not use tags with space characters in them unless the change above is considered on the recieving end of the network.  
+
+    tags can be used : 
+        to state what type of info is in the request 
+        as a way to declare what type or who a client is over a network, say a server and maybe an extra for tag for declaring fulfillment of a routine activity or a client fulfilling on a certain activity.
+        also tags can act as urls 
+        etc
+
+    
   }
 
- // request itself 
 
+ // request itself 
                           tags seperated by commas              pointers to where the sections start
                           |                 |                  |                    | 
   req : SERV_RESP ; tags : also_get_key,hands_on , sec_ptrs : fisrt_section:(at),second:89 , pay_length : (number_of_bytes after the end of this line) ; \n
   This ia an example section . \n
   This ia an example section . \n
 
-  
+  ------- SECTIONS --------
+
+  The sections are enforced by use of pointers delivered in the header.
+  Sections can allow delivery of diff formatted payloads in one request among other uses .
+  Sections have titles and act like key_value pairs.
+  For a controlled connection other headers can be layered onto the protocal by use of sections for functionality.
+
+  This is what the protocal is at the simplest. As I try to refine it i intend on implimenting it in many ways for diif use and discover its vulnerabilities.
+
+  As of now the server configured first parses the headers from a tcp stream and validates them either by format and arrangement of req headers or by use of custom listeners eg a listener is placed to reject requests with headers stating that they have a payload over 1000 bytes.
+  from header parsing the server moves on to parsing sections from a streams payload but with a timer on how long the server shold wait for a streams entire load, as stated in the header.
+
+
+Had to sneak the fact that im 18 in here. Most appropriate place btw.
+I intend on increasing functionality. 
+the request builder uses utf8 encoding to hadle the payloads. The only alternative to this is to allocate extra server time to a client and handle the client after the first  request is parsed.  
+Hopefully the protocal switches to dealing with bytes 
+
+
+
   
 

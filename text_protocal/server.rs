@@ -1,11 +1,11 @@
 // i want the server once it has authenticated the headers to allow sending of sections indefinately
 
 use crate::text_protocal::{
+    event_emmiter::ServerEventEmmiter as EventEmmiter,
     request_builder::{BuiltRequest, HeaderAttributes, ParsedRequest, Request, RequestHeaders},
-    server_event_emmiter::ServerEventEmmiter as EventEmmiter,
     types::{AfterState, Either, Errors, EventEmmiterServer, ServerEvents},
 };
-use core::str;
+use std::str;
 use std::{
     collections::HashMap,
     fmt::Debug,
@@ -19,7 +19,7 @@ use std::{
 /// minimum number of bytes that a succsesfull header can have.
 const MIN_HEADER_LENGTH: usize = 60;
 const HEADER_BUFFER_SIZE: usize = 500;
-
+const MIN_NO_OF_CYCLES_FOR_A_STREAM: usize = 4;
 /// allows config of sizes required by the server.
 #[allow(unused)]
 #[derive(Debug, Clone, Copy)]
@@ -32,21 +32,29 @@ pub struct CarrierSizes {
     // i ask myself whether it should be here
     /// its an optional parameter for constraiting the sections length.
     pub max_length_per_section: Option<usize>,
-    /// Some requests might delay on sending data. This configures how long the server should wait for data before dropping the socket.
-    pub max_server_time_in_millis: u64,
+    /// Some requests might delay on sending data. This configures how many server cycles a request should live for. The server attempts to jump a streams request from one state to another in a cycle, itterating through stored streams.
+    /// The server will :
+    ///     * check if a stream is readable and try proccessing its headers if so, which , if succesfull, will emit a `ServerEvent::HeadersParsed` event for that stream in that cycle. from `Either::None` -> `Either::BuiltRequest(_)` | may pause and continue in the next cycle if headers sent are not complete | -> `Either::Headers(_)`
+    ///     * on the next cycle try to parse a streams sections if it was not dropped by a listener and emit a `ServerEvents::SectionsParsed` event. `Either::Headers(_)` -> `Either::HeadersAndSections(_)`
+    ///     * to to drop the stream, if not listener returns a `AfterState::DropSocket` the stream will get dropped. `
+    ///
+    /// The minimum number of cycles to process a streams payload is ` MIN_NO_OF_CYCLES_FOR_A_STREAM = 4 `. If a value below this is given the server will default to `MIN_NO_OF_CYCLES_FOR_A_STREAM = 4 `.
+    /// If a stream has reched the end of its life time, cycles_left = 0 , the server will drop it automatically.
+    pub max_server_cycles: usize,
 }
 
 /// An implimentation server for the protocal.
 /// The server impliments an enabled listener pool, that is the listeners are granted the ability to affect the flow of request proccesing based on what they say, the enum variant they return.
-/// However, the majority does not win. The enum `AfterState` exposes only two variants. When a listener returns the variant `AfterState::Continue`it is taken lightly that it has no disregards to the continuation of request proccessing but `AfterState::DropSocket` signalls the server to drop the socket when an event was emmited and at least one listener returns this variant.
-/// This applies to all events emmited by the server including `ServerEvents::Disconnect`, if any listener returns `AfterState::DropSocket` for a particular stream about to be discarded the stream will not get dropped and hence persist.
+/// However, the majority does not win. The enum `AfterState` exposes only two variants. When a listener returns the variant `AfterState::RetainSocket`it is taken lightly that it has no disregards to the continuation of request proccessing but `AfterState::DropSocket` signalls the server to drop the socket when an event was emmited and at least one listener returns this variant.
+/// This applies to all events emmited by the server except   `ServerEvents::Disconnect`, only when a listener returns `AfterState::DropSocket` for a particular stream about to be dropped, by event `ServerEvents::ToDropSocket` will the stream get dropped if no listener returns this variant the stream persists untill its life time ends , `but` at this stage the server has read the headers and sections from a streams payload, management of streams beyond this point should be done manually by use of listeners for the event `ServerEvents::ToDropSocket` for the allowed server time .
+/// For the event `ServerEvents::Disconnect` what listeners may plea of this event is discarded, the stream gets automatically dropped regardless of whichever variant a listener returned. The event is only configured server to notify the listeners that a stream/client is to be or has disconnected. This event ,as implimented, is paired with an error emittion of a client disconnect.
+/// For the Event `ServerEvents::ToDropSocket` the server will not drop the stream unless a listener returns `AfterState::DropSocket`, this is how the `auto_drop_socket` option in the server is implimented.
+/// If `auto_drop_sockets` is set to false no listener will be placed by the server to drop these streams and they will remain in the pool, unless a custom listener does this, streams at this stage will be handled by listeners waiting for the event `ServerEvents::ToDropSocket` as they are stuck at this stage, mataphorically, with no one telling them to leave.
 /// This is as configured in the server.
-/// Take of it as, if one or more listeners go against the progression of stream processing their pleas will be heard and the stream will get dropped.
-/// `NOTE` : The above ability of listeners can only be implimented by getting the event emmiter and placing listeners directly, manualy configuring the return type and the server promises to hear your listeners plea.
-/// Methods in this object with prafix `on` do place listeners but are set to not affect flow of stream proccessing.
-/// For more details on the server listeners see `EventEmmiter`
-///
-/// The emits various events at stages, but importantly headers are parsed first before sections.
+/// `In Summary `Take of it as, if one or more listeners go against the progression of stream processing their pleas will be heard and the stream will get dropped for most events .
+/// `NOTE` : The above ability of listeners can only be implimented by getting the event emmiter and placing listeners directly, manualy configuring the return type and the server promises to hear your listener's plea, except for the above stated Event.
+/// Methods in this object with prafix `on` do place listeners but are set to not affect flow of stream proccessing, they all return `AfterState::RetainSocket`.
+/// The server emits various events at stages of payload, but importantly headers are parsed first before sections.
 #[allow(unused)]
 pub struct Server {
     listener_bind_to: String,
@@ -57,15 +65,19 @@ pub struct Server {
         Option<Box<dyn for<'a> FnMut(&'a mut TcpStream, &[u8])>>,
     ),
     sizes: CarrierSizes,
+    /// wther to drop TcpStreams when their payload(headers and sectiona) are done being parsed.
+    /// If set to true `ServerEvents::ToDropSocket` will only get executed once for a streams lifetime in the server, otherwise, the variant will get emitted many times untill a listener says it should be dropped or the stream runs out of server cycles.
+    auto_drop_sockets: bool,
 }
 #[allow(unused)]
 impl Server {
-    pub fn new(addr: &str, carrier_sizes: CarrierSizes) -> Self {
+    pub fn new(addr: &str, carrier_sizes: CarrierSizes, auto_drop_sockets: bool) -> Self {
         Self {
             listener_bind_to: addr.to_string(),
             emmiter: EventEmmiter::new(),
             when_read: (None, None),
             sizes: carrier_sizes,
+            auto_drop_sockets,
         }
     }
     /// gives a mutable refrence to the underlying event emmiter.
@@ -82,7 +94,7 @@ impl Server {
         self.emmiter()
             .on(ServerEvents::Connect, move |stream, _, addr| {
                 call(stream, addr);
-                AfterState::Continue
+                AfterState::RetainSocket
             });
     }
     /// a listener to when a stream becomes first reaable, when a significant number of bytes are first read from a stream.
@@ -104,7 +116,7 @@ impl Server {
                 if let Either::Headers(header, _) = either {
                     call(stream, header, addr)
                 };
-                AfterState::Continue
+                AfterState::RetainSocket
             });
     }
 
@@ -118,10 +130,10 @@ impl Server {
                 if let Either::HeadersAndSections(parse_request) = either {
                     call(stream, parse_request, addr)
                 };
-                AfterState::Continue
+                AfterState::RetainSocket
             });
     }
-    /// appends a listener when a stream
+    /// appends a listener when a stream disconnects
     pub fn on_diconnect(
         &mut self,
         mut call: impl for<'a> FnMut(&'a mut TcpStream, &mut SocketAddr) + 'static,
@@ -131,7 +143,7 @@ impl Server {
                 if let Either::None = either {
                     call(stream, addr)
                 };
-                AfterState::Continue
+                AfterState::RetainSocket
             });
     }
 
@@ -194,6 +206,7 @@ impl Server {
         }
     }
 
+    /// Declares that a stream has been read from and provides
     fn read(&mut self, stream: &mut TcpStream, bytes_read: &[u8]) {
         if let Some(call) = &mut self.when_read.1 {
             call(stream, bytes_read)
@@ -226,13 +239,15 @@ impl Server {
                     .emit(ServerEvents::HeadersParsed, (stream, either, socket))
             }
             Err(err) => {
-                self.emmiter().an_error(err, stream, either, socket);
+                self.emmiter()
+                    .an_error(err, stream, either, socket)
+                    .emit(ServerEvents::Disconnect, (stream, either, socket));
                 false
             }
         }
     }
 
-    /// a boolean indicating wether to reatain the stream or not
+    /// retursn a boolean indicating wether to reatain the stream or not
     fn handle_on_connect(
         &mut self,
         stream: &mut TcpStream,
@@ -245,7 +260,8 @@ impl Server {
         match stream.read(&mut try_buffer) {
             Ok(0) => {
                 self.emmiter()
-                    .an_error(Errors::ClientDisconnected, stream, either, socket);
+                    .an_error(Errors::ClientDisconnected, stream, either, socket)
+                    .emit(ServerEvents::Disconnect, (stream, either, socket));
                 false
             }
             Ok(v) => {
@@ -277,7 +293,8 @@ impl Server {
                         )
                     } else {
                         self.emmiter()
-                            .an_error(Errors::ServerTimeElapsed, stream, either, socket);
+                            .an_error(Errors::ServerTimeElapsed, stream, either, socket)
+                            .emit(ServerEvents::Disconnect, (stream, either, socket));
                         false
                     }
                 } else {
@@ -296,20 +313,32 @@ impl Server {
             Err(ref err) if err.kind() == ErrorKind::WouldBlock => true,
             Err(err) => {
                 self.emmiter()
-                    .an_error(Errors::UnknownErr, stream, either, socket);
+                    .an_error(Errors::UnknownErr, stream, either, socket)
+                    .emit(ServerEvents::Disconnect, (stream, either, socket));
                 false
             }
         }
     }
 
-    /// The router provided will only use one listener in the server.
-    pub fn build(mut self, router: Option<Router>) {
+    /// The router provided will only use one listener in the server under the id : `ROUTER`. That means the router can be managed by emmiter methods by its id . See EventEmmiter management methods.
+    /// The closure `after_cycle` gets called after every server cycle.
+    /// server cycles can be 1000ms or 5ms apart as those are the durations the server waits for a stream when there are no streams present in its pool and when  there are.
+    pub fn build(
+        mut self,
+        router: Option<Router>,
+        mut after_cycle: Option<
+            impl for<'a> FnMut(
+                &'a mut Vec<(TcpStream, Either, SocketAddr, usize)>,
+                &'a mut EventEmmiter,
+            ),
+        >,
+    ) {
         // we get an mpc
-        let (sender, reciever) = mpsc::channel::<(TcpStream, SocketAddr)>();
         let tcp_listener = TcpListener::bind(self.listener_bind_to.clone()).unwrap();
-
+        let (sender, reciever) = mpsc::channel::<(TcpStream, SocketAddr)>();
         let limit = self.sizes.payload_limit;
         let sect_limit = self.sizes.max_length_per_section;
+
         self.emmiter().on(
             ServerEvents::HeadersParsed,
             move |_, either, _| match either {
@@ -330,42 +359,48 @@ impl Server {
                                         }
                                     } else if last.as_ref().unwrap() - ptr > sect_limit {
                                         break 'my_loop false;
-                                    } else {
                                     }
                                     last = Some(ptr);
                                     if i == sct_ptrs.len() - 1 {
                                         break 'my_loop true;
                                     }
+                                    i += 1;
                                 }
                             }
                             (Some(_), None) => false,
                             (None, _) => true,
                         }
                     } {
-                        AfterState::Continue
+                        AfterState::RetainSocket
                     } else {
                         AfterState::DropSocket
                     }
                 }
-                // we explicitly gave a headers parsed if any other variant is provided for this socket drop it. but
+                // we explicitly gave a headers parsed if any other variant is provided for this socket drop it. but this is likely
                 _ => AfterState::DropSocket,
             },
         );
+
         if let Some(router) = router {
             let mut map = router.build_table();
-            self.emmiter().on(
+            self.emmiter().on_with_id(
                 ServerEvents::SectionsParsed,
                 move |stream, either, socket: &mut SocketAddr| match either {
                     Either::HeadersAndSections(parsed) => {
                         match map.get_mut(&parsed.get_header().request_type) {
                             Some(call) => call(stream, parsed, socket),
-                            None => AfterState::Continue,
+                            None => AfterState::RetainSocket,
                         }
                     }
-                    _ => AfterState::Continue,
+                    _ => AfterState::RetainSocket,
                 },
+                "ROUTER".to_string(),
             );
         };
+        if self.auto_drop_sockets {
+            self.emmiter()
+                .on(ServerEvents::ToDropSocket, |_, _, _| AfterState::DropSocket);
+        }
         thread::spawn(move || {
             loop {
                 if let Ok(bundle) = tcp_listener.accept() {
@@ -375,13 +410,13 @@ impl Server {
                 }
             }
         });
-        let mut pool: Vec<(TcpStream, Either, SocketAddr, u64)> = Vec::new();
+        let mut pool: Vec<(TcpStream, Either, SocketAddr, usize)> = Vec::new();
         let const_header_size = HeaderAttributes::knock_youself_out(
             self.sizes.max_header_size,
             self.sizes.max_number_of_sections_to_parse,
         );
         loop {
-            let mut wait: u64 = 10;
+            let mut wait: u64 = if pool.len() == 0 { 1000 } else { 5 };
             match reciever.recv_timeout(Duration::from_millis(wait)) {
                 Ok((mut stream, mut socket)) => {
                     if self.emmiter().emit(
@@ -392,26 +427,27 @@ impl Server {
                             stream,
                             Either::None,
                             socket,
-                            self.sizes.max_server_time_in_millis,
+                            if MIN_NO_OF_CYCLES_FOR_A_STREAM > self.sizes.max_server_cycles {
+                                MIN_NO_OF_CYCLES_FOR_A_STREAM
+                            } else {
+                                self.sizes.max_server_cycles
+                            },
                         ));
                     };
                 }
                 _ => (),
             };
-
             let mut reds: Vec<usize> = Vec::new();
-            let mut check_time = |time_left: &mut u64, i: usize| {
+            let mut check_time = |time_left: &mut usize, i: usize| {
                 if *time_left == 0 {
                     reds.push(i);
-                } else if *time_left - wait <= 0 {
-                    *time_left = 0;
                 } else {
-                    *time_left -= wait
+                    *time_left -= 1 as usize
                 }
             };
             let mut i: usize = 0;
             let max_header_load = self.sizes.max_header_size;
-            for (stream, either, socket, max_server_time) in pool.iter_mut() {
+            for (stream, either, socket, max_server_time_allowed) in pool.iter_mut() {
                 // we try to progress parsing for whicever state the stream is in
                 match either {
                     Either::None => {
@@ -422,9 +458,9 @@ impl Server {
                             max_header_load / HEADER_BUFFER_SIZE,
                             const_header_size.clone(),
                         ) {
-                            *max_server_time = 0;
+                            *max_server_time_allowed = 0;
                         }
-                        check_time(max_server_time, i);
+                        check_time(max_server_time_allowed, i);
                     }
                     Either::BuiltRequest(_) => {
                         if !self.handle_on_connect(
@@ -434,9 +470,9 @@ impl Server {
                             max_header_load / HEADER_BUFFER_SIZE,
                             const_header_size.clone(),
                         ) {
-                            *max_server_time = 0;
+                            *max_server_time_allowed = 0;
                         }
-                        check_time(max_server_time, i);
+                        check_time(max_server_time_allowed, i);
                     }
                     Either::Headers(request_headers, built_request) => {
                         // we need to try to get as many bytes of the stream as we can
@@ -447,7 +483,7 @@ impl Server {
                             let assembled_load =
                                 built_request.payload.to_string() + &load_gotten.unwrap();
                             if assembled_load.len() < load_len {
-                                check_time(max_server_time, i);
+                                check_time(max_server_time_allowed, i);
                                 continue;
                             }
                             *either = Either::HeadersAndSections(ParsedRequest::new_with(
@@ -456,29 +492,32 @@ impl Server {
                                     &assembled_load,
                                     &request_headers,
                                 )
-                                .unwrap(),
+                                .unwrap_or(Vec::new()),
                             ));
                             if !self
                                 .emmiter()
                                 .emit(ServerEvents::SectionsParsed, (stream, either, socket))
                             {
-                                *max_server_time = 0;
+                                *max_server_time_allowed = 0;
                             }
                         } else {
+                            // a none signalls diconnested client
                             self.emmiter()
-                                .an_error(Errors::InvalidUTF8, stream, either, socket);
-                            *max_server_time = 0;
+                                .an_error(Errors::InvalidUTF8, stream, either, socket)
+                                .emit(ServerEvents::Disconnect, (stream, either, socket));
+                            *max_server_time_allowed = 0;
                         }
-                        check_time(max_server_time, i);
+                        check_time(max_server_time_allowed, i);
                     }
-                    Either::HeadersAndSections(parsed_request) => {
-                        if self
+                    Either::HeadersAndSections(_) => {
+                        if !self
                             .emmiter()
-                            .emit(ServerEvents::Disconnect, (stream, either, socket))
+                            .emit(ServerEvents::ToDropSocket, (stream, either, socket))
                         {
-                            *max_server_time = 0;
+                            // times up ni***
+                            *max_server_time_allowed = 0;
                         }
-                        check_time(max_server_time, i);
+                        check_time(max_server_time_allowed, i);
                     }
                 }
                 i += 1;
@@ -487,6 +526,9 @@ impl Server {
             for idx in reds {
                 let _ = pool.remove(idx);
             }
+            if let Some(call) = &mut after_cycle {
+                call(&mut pool, self.emmiter())
+            };
         }
     }
 }
@@ -494,32 +536,32 @@ impl Server {
 type Listener = dyn for<'a> FnMut(&'a mut TcpStream, &ParsedRequest, &mut SocketAddr) + 'static;
 
 /// A struct that aids for configuration of routes in the server.
-/// The router only taps in once headers and sections are parsed, if early action is required `dont` use this.
-/// The `Router` allows one to configure routes for request types and add constraint of tags required in a request.
-/// If more that one tag is required of a route, try to split the load to several routes under the same request_type, that is one tag per route, as a route will only be executed if that tag is present.
+/// The router only taps in once headers and sections are parsed, if earlier action is required `dont` use this.
+/// The `Router` allows one to configure routes for request types and add constraint of tags required in a request for a specific route .
+/// If more that one tag is required of a route, try to split the load to several routes under the same request_type, that is one tag per route, as a route will only be executed if that tag is present in the requests tag pool  .
 /// `Simply` : ... there is no simpler way i can describe that. Maybe this can help.
 ///
 /// ```
 /// // the router
 /// let mut router = Router::new() ;
 ///
-/// fn save_file ( sections : Vec<Sections>) {
+/// fn save_file ( sections : &Vec<Sections>) {
 ///  // working hard ... or hardly working    
 ///  }
 /// // sample
 /// router.route(
 /// 'POST',
-/// Some('file'.to_string()) , move |_tcp_stream , parsed_request , _socket | {
-/// match parsed_request.get_sections() {
-///     Some(v) => save_file(v),
-///     // cheeky boy
-///     _ => ()
-/// }})
+/// Some('file'.to_string()) ,
+///   |_tcp_stream , parsed_request , _socket | {
+///     // never None at this point
+///     save_file(parsed_request.get_sections().as_ref().unwrap())
+/// }
+/// )
 ///
 /// // if  the addition of a second tag was to perform another task. Add it as a seperate listener under the same request_type both will be executed if a request has both ... why was that so hard to say earlier.
 /// router.route(
 /// 'POST',
-/// Some('debug'.to_string()) , move |tcp_stream , parsed_request , _socket | {
+/// Some('debug'.to_string()) ,  |tcp_stream , parsed_request , _socket | {
 ///  // aaahhh we dubugin somethin
 ///  tcp_stream.write("we both know you're larping".as_bytes())
 /// })
@@ -527,10 +569,11 @@ type Listener = dyn for<'a> FnMut(&'a mut TcpStream, &ParsedRequest, &mut Socket
 /// // If a route is configured to have no tag constraint it will always run for that request_type.
 /// router.route(
 /// 'POST',
-/// None, move |tcp_stream , parsed_request , _socket | {
-/// println!("They posting smn ")
-///  
+/// None,  |tcp_stream , parsed_request , _socket | {
+/// println!("They posting smn ");
 /// })
+///
+/// // if the confirmation of both tags is still required for a request just put a route for a tag and check inside the route if the other exists
 ///
 ///
 #[allow(unused)]
@@ -540,6 +583,7 @@ pub struct Router {
 #[allow(unused)]
 impl Router {
     /// will route incoming traffic under the specified request type to this listener. If tag_required is set to Some(value) then the constraint of the incoming request having that tag in its tag pool will be added for this call to be executed.
+    /// The method `ParsedRequest::get_sections()` will always return Some(value) never None.
     pub fn route(
         &mut self,
         request_type: impl Debug,
@@ -553,7 +597,6 @@ impl Router {
     pub fn new() -> Self {
         Router { routes: Vec::new() }
     }
-
     pub fn build_table(
         self,
     ) -> HashMap<
@@ -594,7 +637,7 @@ impl Router {
                             }
                         }
                     }
-                    AfterState::Continue
+                    AfterState::RetainSocket
                 }),
             );
         }
